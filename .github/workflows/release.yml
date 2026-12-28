@@ -1,0 +1,73 @@
+# Publishes a release, which starts an OS patch round on every cluster whose Plan follows this
+# repository. See README.md before changing the schedule or running this by hand.
+name: Start an OS patch round
+
+on:
+  schedule:
+    # Daily, 03:17 UTC. Off the hour because GitHub delays cron jobs that start on the hour.
+    # Clusters notice within 15 minutes and start at their Plan's next window.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: "Why this round is being started (goes into the release notes)"
+        required: false
+        type: string
+
+# The runbook: give no workflow or token contents:write in the channel repository unless it is
+# meant to start rounds. This one is. Nothing else in the workflow gets any permission.
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # through an env var, never interpolated into the script: a dispatch input is user text
+      NOTES_INPUT: ${{ inputs.notes }}
+    steps:
+      - name: Choose the tag
+        id: tag
+        run: |
+          set -euo pipefail
+          # The tag is only a name for the round: the nodes install whatever updates are current
+          # when they run. One per day; a second run on the same day gets the time appended.
+          tag="$(date -u +%Y-%m-%d)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            tag="$(date -u +%Y-%m-%dT%H%MZ)"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the release
+        run: |
+          set -euo pipefail
+          tag='${{ steps.tag.outputs.tag }}'
+          case '${{ github.event_name }}' in
+            schedule) started_by="the daily schedule" ;;
+            *)        started_by="${{ github.actor }} (workflow_dispatch)" ;;
+          esac
+          notes="$(cat <<NOTES
+          OS patch round \`$tag\`, started by $started_by.
+
+          Every cluster whose Plan follows this repository drains and reboots each of its nodes,
+          one at a time, at its next window. The tag is only the round's name: nodes install
+          whatever updates are current when they run.
+
+          ${NOTES_INPUT}
+
+          Do not delete this release to stop a round: pause the Plan instead. See README.md.
+          NOTES
+          )"
+          gh release create "$tag" \
+            --target "$GITHUB_SHA" \
+            --title "$tag" \
+            --notes "$notes" \
+            --latest
+          echo "Published https://github.com/$GH_REPO/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
